@@ -23,13 +23,12 @@ function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-// Every shim keeps a line-per-argument argv record so a word-split path shows
-// up as extra lines, then delegates to the real tool. Only the staging
-// template is exercised here; PATH-update mktemp calls land in the same log.
+// Record one line per argument so a split path shows up as extra arguments.
 function makeShims(root) {
   const shims = join(root, 'shims');
   mkdirSync(shims);
   const mktemp = execFileSync('which', ['mktemp'], { encoding: 'utf8' }).trim();
+  const mv = execFileSync('which', ['mv'], { encoding: 'utf8' }).trim();
   const tar = execFileSync('which', ['tar'], { encoding: 'utf8' }).trim();
   const recorder = (real, log) => `#!/bin/sh
 {
@@ -39,6 +38,7 @@ function makeShims(root) {
 exec ${JSON.stringify(real)} "$@"
 `;
   writeFileSync(join(shims, 'mktemp'), recorder(mktemp, '$PHANTOM_TEST_MKTEMP_CALLS'));
+  writeFileSync(join(shims, 'mv'), recorder(mv, '$PHANTOM_TEST_MV_CALLS'));
   writeFileSync(join(shims, 'tar'), recorder(tar, '$PHANTOM_TEST_TAR_CALLS'));
   writeFileSync(join(shims, 'curl'), `#!/bin/sh
 printf '%s\\n' "$*" >> "$PHANTOM_TEST_CURL_LOG"
@@ -69,9 +69,8 @@ function callsLog(file) {
 }
 
 // A successful offline install through a staging parent containing spaces:
-// the private staging template must reach mktemp as exactly one argv item,
-// and the exit trap must leave only the promoted install behind.
-test('repository installer stages beneath a spaced TMPDIR as one argument and cleans up', (t) => {
+// staging and promotion must each receive the complete paths.
+test('repository installer stages and installs at the exact destination beneath a spaced parent', (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'phantom-staging-spaces-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const fixture = join(root, 'fixture');
@@ -101,6 +100,7 @@ echo '${product} ${version}'
 
   const shims = makeShims(root);
   const mktempCalls = join(root, 'mktemp-calls');
+  const mvCalls = join(root, 'mv-calls');
   const tarCalls = join(root, 'tar-calls');
   const curlLog = join(root, 'curl.log');
   const hashLog = join(root, 'hashed-paths');
@@ -125,6 +125,7 @@ echo '${product} ${version}'
       PHANTOM_TEST_LOCAL_RELEASE_DIR: fixture,
       PHANTOM_TAG: `v${version}`,
       PHANTOM_TEST_MKTEMP_CALLS: mktempCalls,
+      PHANTOM_TEST_MV_CALLS: mvCalls,
       PHANTOM_TEST_TAR_CALLS: tarCalls,
       PHANTOM_TEST_CURL_LOG: curlLog,
       PHANTOM_TEST_HASH_LOG: hashLog,
@@ -146,8 +147,8 @@ echo '${product} ${version}'
     'the spaced staging template must arrive as exactly one argument',
   );
 
-  const staged = readFileSync(invocations, 'utf8').trim().split('\n')
-    .filter((path) => path.includes('.bin.install.'));
+  const invokedPaths = readFileSync(invocations, 'utf8').trim().split('\n');
+  const staged = invokedPaths.filter((path) => path.includes('.bin.install.'));
   assert.deepEqual(staged.map((path) => basename(path)).sort(), ['phantom', 'phantom-mcp']);
   const stageRoots = new Set(staged.map((path) => dirname(dirname(path))));
   assert.equal(stageRoots.size, 1);
@@ -167,6 +168,15 @@ echo '${product} ${version}'
     join(stageRoot, 'candidate'),
     'extraction targets the spaced staging candidate as one argument',
   );
+  const candidate = join(stageRoot, 'candidate');
+  assert.deepEqual(
+    callsLog(mvCalls).filter((args) => args[0] === candidate),
+    [[candidate, install]],
+    'mv receives the complete destination as one argument',
+  );
+  const liveInvocations = invokedPaths.filter((path) => !staged.includes(path));
+  assert.deepEqual(liveInvocations.sort(), [join(install, 'phantom'), join(install, 'phantom-mcp')],
+    'both installed fixture executables run from the exact destination');
 
   assert.equal(existsSync(stageRoot), false, 'the staging directory must be removed');
   assert.ok(existsSync(join(install, 'phantom')));
