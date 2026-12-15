@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -46,12 +46,18 @@ for (const [label, installer] of Object.entries(installers)) {
     const before = lstatSync(rc);
 
     const realMktemp = execFileSync('which', ['mktemp'], { encoding: 'utf8' }).trim();
-    const shim = join(shims, 'mktemp');
-    writeFileSync(shim, `#!/bin/sh
-case "$1" in *.phantom-path.candidate.*) exit 1 ;; esac
-exec ${JSON.stringify(realMktemp)} "$@"
-`);
-    chmodSync(shim, 0o755);
+    writeFileSync(join(shims, 'mktemp'), `#!/bin/sh
+case "$1" in
+  *.phantom-path.candidate.*)
+    set -- "$HOME"/.phantom-path.before.*
+    [ "$#" -eq 1 ] && [ -f "$1" ] || exit 2
+    printf 'injected PATH candidate creation failure\\n' >&2
+    exit 1
+    ;;
+esac
+exec "$TEST_REAL_MKTEMP" "$@"
+`, { mode: 0o755 });
+    writeFileSync(join(shims, 'curl'), '#!/bin/sh\necho "unexpected network request" >&2\nexit 1\n', { mode: 0o755 });
 
     const result = spawnSync('/bin/bash', [installer], {
       encoding: 'utf8',
@@ -59,17 +65,23 @@ exec ${JSON.stringify(realMktemp)} "$@"
       cwd: root,
       env: {
         HOME: home, SHELL: '/bin/bash', PATH: `${shims}:/usr/bin:/bin`,
+        TEST_REAL_MKTEMP: realMktemp,
         PHANTOM_INSTALL_DIR: install, PHANTOM_TEST_ALLOW_INSTALLER_OVERRIDES: '1',
         PHANTOM_TEST_LOCAL_RELEASE_DIR: release, PHANTOM_TAG: 'v1.2.3',
       },
     });
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /injected PATH candidate creation failure/, 'candidate creation failed after the snapshot was allocated');
+    assert.doesNotMatch(result.stderr, /unexpected network request/);
     assert.ok(
       result.stderr.includes(`could not update your shell PATH; add ${install} manually`),
       'the failure is reported with the manual next step',
     );
     assert.ok(!result.stdout.includes('added '), 'no success message for the PATH update');
+    for (const name of ['phantom', 'phantom-mcp']) {
+      accessSync(join(install, name), constants.X_OK);
+    }
     assert.deepEqual(readFileSync(rc), original, 'startup file content is preserved');
     const after = lstatSync(rc);
     assert.equal(after.ino, before.ino, 'startup file is not replaced');
