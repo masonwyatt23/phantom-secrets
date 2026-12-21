@@ -50,7 +50,8 @@ fn run_in(
                 .target(&path)?
                 .read_regular()?
                 .ok_or_else(|| anyhow::anyhow!("{}", crate::util::missing_dotenv_message()))?;
-            let content = std::str::from_utf8(bytes.bytes()).context("Failed to read .env")?;
+            let content = std::str::from_utf8(bytes.bytes())
+                .with_context(|| super::doctor::non_utf8_dotenv_message(&path))?;
             (path, Some(DotenvFile::parse_str(content)))
         }
     };
@@ -210,7 +211,7 @@ pub(super) fn resolve_dotenv_anchored(
             continue;
         };
         let content = std::str::from_utf8(bytes.bytes())
-            .with_context(|| format!("Failed to read {}", path.display()))?;
+            .with_context(|| super::doctor::non_utf8_dotenv_message(&path))?;
         let dotenv = DotenvFile::parse_str(content);
         if dotenv
             .entries()
@@ -265,7 +266,7 @@ fn read_dotenv_anchored(
         )
     })?;
     let content = std::str::from_utf8(bytes.bytes())
-        .with_context(|| format!("Failed to read {}", path.display()))?;
+        .with_context(|| super::doctor::non_utf8_dotenv_message(&path))?;
     Ok((path, DotenvFile::parse_str(content)))
 }
 
@@ -306,6 +307,24 @@ mod tests {
         );
         assert!(example.contains("API_KEY=your_api_key_here"));
         assert!(example.contains("APP_MODE=development"));
+    }
+
+    /// A non-UTF-8 `.env` names the file and the fix, and writes nothing.
+    #[test]
+    fn non_utf8_dotenv_names_the_file_and_the_fix() {
+        let project = tempfile::tempdir().unwrap();
+        let root = crate::test_support::canonical_tempdir_path(&project);
+        std::fs::write(root.join(".env"), b"APP_MODE=\xff\n").unwrap();
+        let error = format!(
+            "{:#}",
+            run_in(&root, ".env.example", false, || {}).unwrap_err()
+        );
+        assert!(
+            error.contains(".env: Managed dotenv is not valid UTF-8"),
+            "{error}"
+        );
+        assert!(error.contains("re-save it as UTF-8"), "{error}");
+        assert!(!root.join(".env.example").exists());
     }
 
     #[test]

@@ -31,7 +31,7 @@ pub(super) fn write_stats(
     if analytics || min_anomaly_score.is_some() {
         let report =
             phantom_core::analytics::compute_analytics(phantom_core::analytics::Period::All)
-                .map_err(|e| anyhow::anyhow!("Failed to compute analytics: {e}"))?;
+                .map_err(audit_log_read_error)?;
         return render_stats_analytics(&report, json, top, min_anomaly_score, out, err);
     }
 
@@ -314,7 +314,7 @@ pub(super) fn write_export(
     }
 
     let records = phantom_core::analytics::export_records(period, min_anomaly_score)
-        .map_err(|e| anyhow::anyhow!("Failed to export records: {e}"))?;
+        .map_err(audit_log_read_error)?;
 
     if records.is_empty() {
         writeln!(
@@ -370,8 +370,7 @@ pub fn run_analytics(
     // records describe the same events.
     let now = phantom_core::clock::now_unix();
     let phantom_core::analytics::AnalyticsExport { report, records } =
-        export_analytics(period, min_anomaly_score, now)
-            .map_err(|e| anyhow::anyhow!("Failed to compute analytics: {e}"))?;
+        export_analytics(period, min_anomaly_score, now).map_err(audit_log_read_error)?;
 
     let analytics: Vec<&phantom_core::analytics::SecretAnalytics> = report
         .secrets
@@ -482,6 +481,14 @@ impl AnalyticsExportPlan {
     }
 }
 
+/// Analytics and export read only the local audit log, so a failure here is a
+/// read of `~/.phantom/audit.log`; the I/O error names the cause.
+fn audit_log_read_error(error: std::io::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Failed to read the audit log for analytics: {error}. Check ~/.phantom/audit.log with `phantom audit verify`, then retry"
+    )
+}
+
 fn prepare_analytics_export(filename: &str) -> Result<AnalyticsExportPlan> {
     let project_dir = std::env::current_dir().context("Failed to resolve the current project")?;
     prepare_analytics_export_in(&project_dir, filename)
@@ -491,7 +498,7 @@ pub(super) fn prepare_analytics_export_in(
     project_dir: &std::path::Path,
     filename: &str,
 ) -> Result<AnalyticsExportPlan> {
-    phantom_core::fs::validate_project_filename(filename).context("Invalid --export filename")?;
+    phantom_core::fs::validate_project_filename(filename).context("Invalid --export filename; pass one plain file name in the current project, such as `--export audit-analytics.json`")?;
     let path = project_dir.join(filename);
     if phantom_core::fs::read_regular_file(&path)
         .with_context(|| format!("Refusing unsafe analytics export target {}", path.display()))?
@@ -508,6 +515,26 @@ pub(super) fn prepare_analytics_export_in(
 #[cfg(test)]
 mod errmsg_tests {
     use super::*;
+
+    #[test]
+    fn audit_log_and_export_name_failures_show_the_fix() {
+        let error =
+            audit_log_read_error(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                .to_string();
+        assert!(
+            error.starts_with("Failed to read the audit log for analytics: "),
+            "{error}"
+        );
+        assert!(error.contains("`phantom audit verify`"), "{error}");
+        let root = tempfile::tempdir().unwrap();
+        let error = format!(
+            "{:#}",
+            prepare_analytics_export_in(root.path(), "../out.json")
+                .err()
+                .unwrap()
+        );
+        assert!(error.contains("`--export audit-analytics.json`"), "{error}");
+    }
 
     #[test]
     fn invalid_period_and_format_show_a_working_flag() {

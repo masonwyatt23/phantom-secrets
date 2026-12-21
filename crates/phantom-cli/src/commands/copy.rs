@@ -31,7 +31,7 @@ pub fn run(
 
     let source_dir = std::env::current_dir()?
         .canonicalize()
-        .context("Failed to resolve source project directory")?;
+        .context("Cannot resolve the current directory as the source project (it may have been moved or deleted); nothing was copied. `cd` into the source project again, then rerun `phantom copy <KEY> --to <DIR>`")?;
     let target_dir = resolve_target(&source_dir, target_dir)?;
     if source_dir == target_dir {
         anyhow::bail!(
@@ -212,7 +212,7 @@ fn list_copy_target_names(
 ) -> Result<Vec<String>> {
     let names = target_vault
         .list()
-        .context("Failed to list target vault entries")?;
+        .context("Failed to list the target project's vault, so nothing was copied; run `phantom doctor` in the target directory to check its vault backend, then retry")?;
     crate::util::require_complete_inventory(
         target_vault,
         target_project_id,
@@ -243,7 +243,7 @@ fn retrieve_gated_copy_source(
     )?;
     let metadata = source_vault
         .get_metadata(name)
-        .context("Failed to read source secret metadata")?;
+        .context("Failed to read this secret's lifecycle metadata, so its value was not read and nothing was copied; run `phantom doctor` here to check the vault backend, then retry")?;
     let value = retrieve_copy_source(source_vault, source_config.local_project_id(), name)?;
     Ok((metadata, value))
 }
@@ -289,7 +289,12 @@ fn require_trusted_terminal_copy(
         &mut std::io::stderr(),
         "> ",
     )
-    .context("Failed to read trusted-terminal copy confirmation")?;
+    .with_context(|| {
+        format!(
+            "Failed to read the copy confirmation, so no source secret was read and no target state changed. {}",
+            crate::util::challenge_retry("phantom copy <KEY> --to <DIR>")
+        )
+    })?;
     if response.trim_end_matches(['\r', '\n']) != challenge {
         anyhow::bail!(
             "Copy confirmation did not match exactly. No source secret was read and no target state changed. {}",
@@ -372,8 +377,12 @@ fn dotenv_has_key(before: Option<&[u8]>, name: &str) -> Result<bool> {
     let Some(bytes) = before else {
         return Ok(false);
     };
-    let content = std::str::from_utf8(bytes)
-        .context("Target managed dotenv is not valid UTF-8; refusing to inspect or rewrite it")?;
+    let content = std::str::from_utf8(bytes).with_context(|| {
+        format!(
+            "Target {}; copy made no vault, config, or file changes",
+            super::doctor::NON_UTF8_DOTENV_FIX
+        )
+    })?;
     let dotenv = DotenvFile::parse_str(content);
     dotenv.validate_for_mutation().with_context(|| {
         format!(
@@ -386,6 +395,21 @@ fn dotenv_has_key(before: Option<&[u8]>, name: &str) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    /// A target dotenv that is not UTF-8 is refused with the re-save fix and
+    /// the promise that nothing changed.
+    #[test]
+    fn non_utf8_target_dotenv_names_the_fix() {
+        let error = format!(
+            "{:#}",
+            super::dotenv_has_key(Some(b"API_KEY=\xff\n"), "API_KEY").unwrap_err()
+        );
+        assert!(error.contains("re-save it as UTF-8"), "{error}");
+        assert!(
+            error.contains("copy made no vault, config, or file changes"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn target_conflict_names_both_fixes_and_changes_nothing() {
         let error = target_conflict(
